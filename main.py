@@ -1,48 +1,33 @@
-"""Flow-filtered sniper with a runner pyramid for the pump.fun 6h replay.
+"""Selective pump.fun replay bot: proven flow in, runner pyramid, hard exits.
 
-This instance (top 10 share $2, free entry) is scored purely by net PnL
-after fees on a future frozen 6-hour window, with a guardrail of a
-round trip of at least 0.01 SOL on each of at least 20 coins. The dev
-window is the same one the earlier pump sprints graded on, and the
-lessons from those boards are consistent: buying every launch bleeds
-curve fees on coins that never move, a fixed tiny stake that scalps
-+25% cannot reach the paid places, and the bots that place pyramid
-into the one runner instead of selling it once.
+Scoring here is net PnL after every fee over a frozen six-hour window,
+with a guardrail round trip on at least twenty coins. Two failure
+modes dominate this template. Spraying every launch pays curve and
+transaction fees on hundreds of coins that never move. Scalping a
+small fixed stake at a modest target leaves the one genuine runner
+behind, and that runner is where the paid places come from.
 
-Entry therefore demands proof of demand while the coin is still young:
-  * at least MIN_BUYERS distinct non-creator wallets bought inside the
-    last FLOW_WINDOW_SLOTS slots,
-  * age at most MAX_AGE_SLOTS, so we never chase a vertical candle,
-  * creator dev-buy at most DEV_BUY_MAX (a big dev bag is a dump
-    waiting to happen),
-  * the harness size cap (1% of real reserves) already allows the
-    floor stake, meaning real liquidity arrived while the coin is
-    young.
-The stake scales with that cap, min(cap, STAKE_MAX) and never below
-STAKE_FLOOR: liquid launches get a real position, thin ones get the
-floor or nothing. At most five positions are held at once, which also
-keeps the 20-coin guardrail reachable over six hours of flow.
+This bot therefore waits for evidence before spending anything. A
+coin qualifies only while it is young, only after several distinct
+wallets other than its creator have bought recently, only when the
+creator's own early bag stayed small, and only when real reserves are
+already deep enough that the per-order cap permits a meaningful
+stake. Position size follows that cap between a floor and a ceiling,
+so liquid launches receive more capital than thin ones.
 
-Pyramid: a position marked at ADD_MULTIPLES[0] times cost earns one
-add of its original stake; reaching the second multiple earns one
-more. Winners raise their own ceiling, losers never see a second
-lamport. Adds respect the size cap and free cash.
+A holding that appreciates strongly earns additional stake in two
+steps, each add equal to the original entry. Nothing is averaged
+down. Exits are fixed rules rather than judgement calls: bank a
+doubling over blended cost, cut a position that falls a fifth below
+cost, otherwise let the harness flatten whatever remains at the end.
+Earlier graded variants showed trailing stops selling recoveries and
+stall-based rotation churning the five position slots into fee
+bleed, so neither mechanism exists here.
 
-Exits are mechanical, marked from the curve's virtual reserves:
-  * take profit at TP_BPS (+100%) over blended cost — on this dev
-    window +100% banked the runner, while +150% and +250% gave it
-    back and +60% sold it too early,
-  * stop loss at SL_BPS (-20%) under cost.
-There is deliberately no trailing stop and no stall rotation: both
-were graded on this window in earlier sprints and both destroyed the
-result (the trailing stop sold recoveries; stall rotation churned the
-five slots into hundreds of fresh fee-paying entries). A coin that
-hits neither bar is closed by the harness flatten at the end.
-
-Everything is a pure function of the batches seen: no clock, no
-network, no randomness, so both graded executions agree byte for
-byte. Standard library only; the wire protocol is vendor/makefun_bot.py
-from the competition kit SDK.
+The decision function is deterministic: identical batches always
+produce identical orders, with no clock, network, or randomness.
+Only the standard library is used; vendor/makefun_bot.py carries the
+wire protocol from the kit SDK.
 """
 
 import os
@@ -50,236 +35,236 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
 
-import makefun_bot  # noqa: E402  (after the sys.path line: -P drops the script dir)
+import makefun_bot  # noqa: E402
 
-LAMPORTS = makefun_bot.LAMPORTS_PER_SOL
+SOL = makefun_bot.LAMPORTS_PER_SOL
 
-# --- entry filter -----------------------------------------------------------
-MIN_BUYERS = 3                     # distinct recent non-creator buyers
-FLOW_WINDOW_SLOTS = 480            # ...seen inside this many slots
-MAX_AGE_SLOTS = 240                # enter only while the coin is this young
-DEV_BUY_MAX_LAMPORTS = LAMPORTS * 2         # creator bag cap: 2 SOL
-STAKE_FLOOR_LAMPORTS = LAMPORTS // 50       # 0.02 SOL minimum entry
-STAKE_MAX_LAMPORTS = LAMPORTS // 20         # 0.05 SOL cap-scaled maximum
-BUY_SLIPPAGE_BPS = 1500            # young curves move fast; allow the fill
+# Qualification thresholds for a fresh launch.
+FLOW_WALLETS_NEEDED = 3
+FLOW_LOOKBACK_SLOTS = 480
+OLDEST_ENTRY_AGE_SLOTS = 240
+CREATOR_BAG_LIMIT = 2 * SOL
 
-# --- pyramid adds -----------------------------------------------------------
-ADD_MULTIPLES_BPS = (16000, 26000)  # add at +60%, then again at +160%
+# Position sizing: the reserve cap decides, inside this corridor.
+MIN_STAKE = SOL // 50
+MAX_STAKE = SOL // 20
+ENTRY_SLIPPAGE_BPS = 1500  # young curves move fast; let the fill happen
 
-# --- exit rules -------------------------------------------------------------
-TP_BPS = 10000                     # take profit at +100% over blended cost
-SL_BPS = 2000                      # stop loss at -20% under cost
-SELL_SLIPPAGE_BPS = 10000          # exits must fill; price already decided
+# A winner may be topped up twice, at these marks over cost.
+TOP_UP_MARKS_BPS = (16000, 26000)
 
-# Per-coin bookkeeping, keyed by mint:
-#   creator   wallet that created the coin (None if first seen via a trade)
-#   born      slot of the CreateEvent (None if never seen)
-#   dev_buy   lamports the creator spent buying near birth
-#   buyers    list of (slot, wallet) for non-creator buys, pruned by window
-#   entered   True once we have sent (or decided against) our one entry
-#   bought_at slot our entry was decided on
-#   stake0    lamports of the first entry, the pyramid add size
-#   adds      pyramid adds already sent
-coins = {}
+# Mechanical exits, measured against blended cost.
+BANK_GAIN_BPS = 10000
+CUT_LOSS_BPS = 2000
+EXIT_SLIPPAGE_BPS = 10000
+
+# mint -> dict(creator, born_slot, creator_spent, recent_buys,
+#              decided, first_stake, top_ups)
+book = {}
 
 
-def coin_for(mint):
-    c = coins.get(mint)
-    if c is None:
-        c = {"creator": None, "born": None, "dev_buy": 0, "buyers": [],
-             "entered": False, "bought_at": None, "stake0": 0, "adds": 0}
-        coins[mint] = c
-    return c
+def ledger(mint):
+    row = book.get(mint)
+    if row is None:
+        row = {
+            "creator": None,
+            "born_slot": None,
+            "creator_spent": 0,
+            "recent_buys": [],
+            "decided": False,
+            "first_stake": 0,
+            "top_ups": 0,
+        }
+        book[mint] = row
+    return row
 
 
-def note_event(e):
-    """Fold one market event into the per-coin bookkeeping."""
-    mint = e.get("mint")
+def absorb(event):
+    mint = event.get("mint")
     if not mint:
         return
-    c = coin_for(mint)
-    kind = e.get("event")
-    slot = e.get("slot", 0)
+    row = ledger(mint)
+    slot = event.get("slot", 0)
+    kind = event.get("event")
     if kind == "CreateEvent":
-        c["creator"] = e.get("creator") or e.get("user")
-        c["born"] = slot
-    elif kind == "TradeEvent":
-        user = e.get("user")
-        creator = e.get("creator") or c["creator"]
-        if c["creator"] is None and creator:
-            c["creator"] = creator
-        amount = int(e.get("quote_amount") or e.get("sol_amount") or 0)
-        if e.get("is_buy"):
-            if user and creator and user == creator:
-                if c["born"] is None or slot - c["born"] <= MAX_AGE_SLOTS:
-                    c["dev_buy"] += amount
-            elif user:
-                c["buyers"].append((slot, user))
-        cutoff = slot - FLOW_WINDOW_SLOTS
-        if c["buyers"] and c["buyers"][0][0] < cutoff:
-            c["buyers"] = [b for b in c["buyers"] if b[0] >= cutoff]
+        row["creator"] = event.get("creator") or event.get("user")
+        row["born_slot"] = slot
+        return
+    if kind != "TradeEvent":
+        return
+    actor = event.get("user")
+    creator = event.get("creator") or row["creator"]
+    if row["creator"] is None and creator:
+        row["creator"] = creator
+    spent = int(event.get("quote_amount") or event.get("sol_amount") or 0)
+    if event.get("is_buy") and actor:
+        young = row["born_slot"] is None or slot - row["born_slot"] <= OLDEST_ENTRY_AGE_SLOTS
+        if creator and actor == creator:
+            if young:
+                row["creator_spent"] += spent
+        else:
+            row["recent_buys"].append((slot, actor))
+    horizon = slot - FLOW_LOOKBACK_SLOTS
+    buys = row["recent_buys"]
+    if buys and buys[0][0] < horizon:
+        row["recent_buys"] = [pair for pair in buys if pair[0] >= horizon]
 
 
-def recent_distinct_buyers(c, slot):
-    cutoff = slot - FLOW_WINDOW_SLOTS
-    seen = set()
-    for at, wallet in c["buyers"]:
-        if at >= cutoff:
-            seen.add(wallet)
-    return len(seen)
+def distinct_recent_buyers(row, slot):
+    horizon = slot - FLOW_LOOKBACK_SLOTS
+    wallets = {wallet for at, wallet in row["recent_buys"] if at >= horizon}
+    return len(wallets)
 
 
-def marked_value_lamports(state, mint, holding):
-    """Spot value of a holding from the curve's virtual reserves.
-
-    Selling moves the curve, so this overstates proceeds a little; the
-    take-profit bar is set with that in mind and the stop loss errs
-    early. Returns None when the curve is unknown or degenerate.
-    """
+def spot_value(state, mint, holding):
     curve = state.curves.get(mint)
     if curve is None or curve.virtual_token_reserves <= 0:
         return None
     return holding.token_amount * curve.virtual_quote_reserves // curve.virtual_token_reserves
 
 
-def multiple_bps(state, mint, holding):
-    """Marked value as bps of cost (10000 = break-even), or None."""
-    value = marked_value_lamports(state, mint, holding)
+def mark_bps(state, mint, holding):
+    value = spot_value(state, mint, holding)
     if value is None or holding.cost_lamports <= 0:
         return None
     return value * 10000 // holding.cost_lamports
 
 
-def exit_orders(state, budget):
-    """Sell orders for held coins that hit an exit rule this batch."""
+def sell_orders(state, budget):
+    already_selling = {
+        pending.order["mint"]
+        for pending in state.pending.values()
+        if pending.order["side"] == "sell"
+    }
     orders = []
-    pending_sells = {p.order["mint"] for p in state.pending.values()
-                     if p.order["side"] == "sell"}
     for mint in sorted(state.positions):
         if len(orders) >= budget:
             break
-        if mint in pending_sells:
+        if mint in already_selling:
             continue
-        holding = state.positions[mint]
         curve = state.curves.get(mint)
         if curve is not None and curve.complete:
-            continue  # the harness closes completed curves itself
-        mult = multiple_bps(state, mint, holding)
-        reason = None
-        if mult is not None:
-            if mult >= 10000 + TP_BPS:
-                reason = "take profit"
-            elif mult <= 10000 - SL_BPS:
-                reason = "stop loss"
-        if reason is not None:
-            orders.append({"side": "sell", "mint": mint,
-                           "token_amount": holding.token_amount,
-                           "max_slippage_bps": SELL_SLIPPAGE_BPS})
+            continue
+        mark = mark_bps(state, mint, state.positions[mint])
+        if mark is None:
+            continue
+        bank = mark >= 10000 + BANK_GAIN_BPS
+        cut = mark <= 10000 - CUT_LOSS_BPS
+        if bank or cut:
+            orders.append({
+                "side": "sell",
+                "mint": mint,
+                "token_amount": state.positions[mint].token_amount,
+                "max_slippage_bps": EXIT_SLIPPAGE_BPS,
+            })
     return orders
 
 
-def add_orders(state, budget, free_cash):
-    """Pyramid adds for positions that earned a bigger ceiling."""
+def top_up_orders(state, budget, cash):
     orders = []
     if budget <= 0:
-        return orders, free_cash
-    tx = state.tx_fee_lamports()
-    pending = {p.order["mint"] for p in state.pending.values()}
+        return orders, cash
+    fee = state.tx_fee_lamports()
+    busy = {pending.order["mint"] for pending in state.pending.values()}
     for mint in sorted(state.positions):
         if len(orders) >= budget:
             break
-        if mint in pending:
+        if mint in busy:
             continue
-        c = coin_for(mint)
-        if c["adds"] >= len(ADD_MULTIPLES_BPS) or c["stake0"] <= 0:
+        row = ledger(mint)
+        if row["top_ups"] >= len(TOP_UP_MARKS_BPS) or row["first_stake"] <= 0:
             continue
         curve = state.curves.get(mint)
         if curve is None or curve.complete:
             continue
-        mult = multiple_bps(state, mint, state.positions[mint])
-        if mult is None or mult < ADD_MULTIPLES_BPS[c["adds"]]:
+        mark = mark_bps(state, mint, state.positions[mint])
+        if mark is None or mark < TOP_UP_MARKS_BPS[row["top_ups"]]:
             continue
-        cap = state.max_buy_lamports(mint)
-        amount = min(c["stake0"], cap)
-        if amount < STAKE_FLOOR_LAMPORTS or free_cash < amount + tx:
+        amount = min(row["first_stake"], state.max_buy_lamports(mint))
+        if amount < MIN_STAKE or cash < amount + fee:
             continue
-        orders.append({"side": "buy", "mint": mint,
-                       "quote_lamports": amount,
-                       "max_slippage_bps": BUY_SLIPPAGE_BPS})
-        c["adds"] += 1
-        free_cash -= amount + tx
-    return orders, free_cash
+        orders.append({
+            "side": "buy",
+            "mint": mint,
+            "quote_lamports": amount,
+            "max_slippage_bps": ENTRY_SLIPPAGE_BPS,
+        })
+        row["top_ups"] += 1
+        cash -= amount + fee
+    return orders, cash
 
 
-def entry_orders(state, batch, budget, free_cash, open_slots):
-    """Buy orders for young coins whose tape just proved real demand."""
+def fresh_entry_orders(state, batch, budget, cash, free_slots):
     orders = []
-    if budget <= 0 or open_slots <= 0:
+    if budget <= 0 or free_slots <= 0:
         return orders
-    tx = state.tx_fee_lamports()
-    held_or_pending = set(state.positions)
-    for p in state.pending.values():
-        if p.order["side"] == "buy":
-            held_or_pending.add(p.order["mint"])
-    seen_this_batch = []
-    for e in batch["events"]:
-        mint = e.get("mint")
-        if mint and mint not in seen_this_batch:
-            seen_this_batch.append(mint)
-    for mint in seen_this_batch:
-        if len(orders) >= budget or open_slots <= 0:
+    fee = state.tx_fee_lamports()
+    committed = set(state.positions)
+    for pending in state.pending.values():
+        if pending.order["side"] == "buy":
+            committed.add(pending.order["mint"])
+    touched = []
+    for event in batch["events"]:
+        mint = event.get("mint")
+        if mint and mint not in touched:
+            touched.append(mint)
+    for mint in touched:
+        if len(orders) >= budget or free_slots <= 0:
             break
-        c = coins.get(mint)
-        if c is None or c["entered"] or mint in held_or_pending:
+        row = book.get(mint)
+        if row is None or row["decided"] or mint in committed:
             continue
-        if c["born"] is None:
-            continue  # never saw the birth: age and dev-buy are unknowable
-        age = state.slot - c["born"]
-        if age < 0 or age > MAX_AGE_SLOTS:
-            c["entered"] = True  # too old now, and only getting older
+        if row["born_slot"] is None:
             continue
-        if c["dev_buy"] > DEV_BUY_MAX_LAMPORTS:
-            c["entered"] = True  # creator bag too big; never reconsider
+        age = state.slot - row["born_slot"]
+        if age < 0 or age > OLDEST_ENTRY_AGE_SLOTS:
+            row["decided"] = True
             continue
-        if recent_distinct_buyers(c, state.slot) < MIN_BUYERS:
-            continue  # flow not proven yet; a later batch may prove it
+        if row["creator_spent"] > CREATOR_BAG_LIMIT:
+            row["decided"] = True
+            continue
+        if distinct_recent_buyers(row, state.slot) < FLOW_WALLETS_NEEDED:
+            continue
         curve = state.curves.get(mint)
         if curve is None or curve.complete:
-            c["entered"] = True
+            row["decided"] = True
             continue
         cap = state.max_buy_lamports(mint)
-        if cap < STAKE_FLOOR_LAMPORTS:
-            continue  # reserves too thin: the cap is a liquidity filter
-        amount = min(STAKE_MAX_LAMPORTS, cap)
-        if free_cash < amount + tx:
+        if cap < MIN_STAKE:
             continue
-        orders.append({"side": "buy", "mint": mint,
-                       "quote_lamports": amount,
-                       "max_slippage_bps": BUY_SLIPPAGE_BPS})
-        c["entered"] = True
-        c["bought_at"] = state.slot
-        c["stake0"] = amount
-        free_cash -= amount + tx
-        open_slots -= 1
+        stake = min(MAX_STAKE, cap)
+        if cash < stake + fee:
+            continue
+        orders.append({
+            "side": "buy",
+            "mint": mint,
+            "quote_lamports": stake,
+            "max_slippage_bps": ENTRY_SLIPPAGE_BPS,
+        })
+        row["decided"] = True
+        row["first_stake"] = stake
+        cash -= stake + fee
+        free_slots -= 1
     return orders
 
 
-def on_batch(state, batch):
-    for e in batch["events"]:
-        note_event(e)
+def decide(state, batch):
+    for event in batch["events"]:
+        absorb(event)
     caps = state.hello["caps"]
     budget = caps["max_orders_per_batch"]
-    orders = exit_orders(state, budget)
-    free_cash = state.free_cash_lamports()
-    adds, free_cash = add_orders(state, budget - len(orders), free_cash)
-    orders += adds
-    # A sell decided this batch does not free its position slot until it
-    # fills, so entries still respect the committed-position count.
-    open_slots = caps["max_open_positions"] - state.committed_position_count()
-    orders += entry_orders(state, batch, budget - len(orders),
-                           free_cash, open_slots)
+    orders = sell_orders(state, budget)
+    cash = state.free_cash_lamports()
+    extra, cash = top_up_orders(state, budget - len(orders), cash)
+    orders.extend(extra)
+    # Pending sells have not freed their slot yet, so fresh entries
+    # still count every committed position against the cap.
+    free_slots = caps["max_open_positions"] - state.committed_position_count()
+    orders.extend(
+        fresh_entry_orders(state, batch, budget - len(orders), cash, free_slots)
+    )
     return orders
 
 
 if __name__ == "__main__":
-    makefun_bot.run(on_batch)
+    makefun_bot.run(decide)
